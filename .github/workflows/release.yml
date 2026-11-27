@@ -12,14 +12,14 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v5
 
       - name: Проверить версию в теге
         run: |
@@ -61,7 +61,7 @@ jobs:
           cp app/build/outputs/apk/release/app-release.apk "OrderControl-$VERSION.apk"
 
       - name: Опубликовать релиз
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: OrderControl-*.apk
           fail_on_unmatched_files: true
