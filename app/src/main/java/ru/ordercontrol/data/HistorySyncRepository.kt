@@ -119,9 +119,11 @@ class HistorySyncRepository(
         }
         return HistoryExchange(
             operator = operator.displayName,
-            push = records.map { (id, record) -> record.toPushItem(id) },
+            // Большой завал отправляем частями: запрос записи не должен
+            // раздуваться до сотен строк и отваливаться по таймауту.
+            push = records.entries.take(MAX_PUSH_ITEMS).map { (id, record) -> record.toPushItem(id) },
             operatorId = operator.id,
-            recordIds = records.mapValues { it.value.id },
+            recordIds = records.entries.take(MAX_PUSH_ITEMS).associate { (id, record) -> id to record.id },
         )
     }
 
@@ -189,6 +191,9 @@ class HistorySyncRepository(
     companion object {
         /** Срок хранения строки во вкладке `history`; столько же в скрипте. */
         const val RETENTION_DAYS = 2
+
+        /** Сколько своих записей уходит в одном запросе; остальное — следующими. */
+        private const val MAX_PUSH_ITEMS = 200
 
         val RETENTION_MS: Long = RETENTION_DAYS * 24 * 60 * 60 * 1000L
 

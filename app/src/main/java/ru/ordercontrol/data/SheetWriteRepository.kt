@@ -229,8 +229,12 @@ class SheetWriteRepository(
                     outcome.errors.add("ошибка записи: ${result.reason}")
                 }
 
-                SheetWriteResult.NoNetwork -> {
-                    outcome.errors.add("нет сети")
+                is SheetWriteResult.NoNetwork -> {
+                    // Причину показываем оператору: «нет сети» одинаково
+                    // выглядит и при обрыве, и при таймауте, и при блокировке.
+                    outcome.errors.add(
+                        result.reason?.let { "нет сети: $it" } ?: "нет сети",
+                    )
                 }
             }
         }

@@ -63,13 +63,14 @@ class SheetWriteRepositoryTest {
                     writtenTab = tab
                     SheetWriteResult.Success(tab, orders.map { SheetWrittenRow(it.address, 1, column = 1) })
                 } else {
-                    SheetWriteResult.NoNetwork
+                    SheetWriteResult.NoNetwork(reason = "таймаут")
                 }
             },
         ).send { }
 
         assertEquals(2, calls)
-        assertTrue(outcome.errors.contains("нет сети"))
+        // Причина обрыва видна оператору рядом с «нет сети».
+        assertTrue(outcome.errors.contains("нет сети: таймаут"))
         // Первая вкладка записана — её заказ подтверждён по ответу скрипта,
         // а не оставлен открытым.
         assertEquals(1, outcome.confirmed)

@@ -1,7 +1,9 @@
 package ru.ordercontrol.data
 
+import android.util.Log
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -60,7 +62,14 @@ sealed interface SheetWriteResult {
 
     data class Failure(val reason: String) : SheetWriteResult
 
-    data object NoNetwork : SheetWriteResult
+    /**
+     * Запрос не дошёл до скрипта или ответ не пришёл.
+     *
+     * @param reason техническая причина (`SocketTimeoutException`, `SSLHandshakeException`
+     *   и т. п.). Показывается оператору рядом с «нет сети»: без неё не отличить
+     *   обрыв от блокировки и от таймаута, а лечатся они по-разному.
+     */
+    data class NoNetwork(val reason: String? = null) : SheetWriteResult
 }
 
 /**
@@ -83,19 +92,33 @@ class SheetWriteClient(private val endpointUrl: String = DEFAULT_ENDPOINT) {
 
         val body = buildWriteBody(tab, orders, operator, push)
 
-        val response = try {
-            post(body)
-        } catch (_: IOException) {
-            return@withContext SheetWriteResult.NoNetwork
-        }
-        val responseBody = response.body
-            ?: return@withContext SheetWriteResult.Failure("HTTP ${response.code}")
+        // Одна повторная попытка: мобильная сеть рвёт соединение на ровном
+        // месте, а скрипт дедуплицирует заказы, поэтому повтор безопасен.
+        var lastError: IOException? = null
+        repeat(ATTEMPTS) { attempt ->
+            if (attempt > 0) delay(RETRY_DELAY_MS)
+            val response = try {
+                post(body)
+            } catch (e: IOException) {
+                lastError = e
+                Log.w(TAG, "Запись в таблицу: попытка ${attempt + 1} не удалась", e)
+                return@repeat
+            }
 
-        parse(responseBody, tab)
+            val responseBody = response.body
+            if (responseBody == null) {
+                Log.w(TAG, "Запись в таблицу: HTTP ${response.code} без JSON в теле")
+                return@withContext SheetWriteResult.Failure("HTTP ${response.code}")
+            }
+            return@withContext parse(responseBody, tab)
+        }
+
+        SheetWriteResult.NoNetwork(reason = lastError?.let(::describe))
     }
 
     /** POST и чтение тела ответа; тело — `null`, если сервер ответил не 200. */
-    private fun post(body: String): WebAppPost.Response = WebAppPost.post(endpointUrl, body)
+    private fun post(body: String): WebAppPost.Response =
+        WebAppPost.post(endpointUrl, body, timeoutMs = TIMEOUT_MS)
 
     private fun parse(response: String, tab: String): SheetWriteResult {
         val json = try {
@@ -123,6 +146,21 @@ class SheetWriteClient(private val endpointUrl: String = DEFAULT_ENDPOINT) {
     }
 
     companion object {
+        private const val TAG = "SheetWrite"
+
+        /** Сколько раз пробуем отправить: первая попытка и один повтор. */
+        private const val ATTEMPTS = 2
+
+        private const val RETRY_DELAY_MS = 1_500L
+
+        /**
+         * Ответ на запись идёт дольше обмена историей: скрипт пишет заказы,
+         * обновляет вкладку `history` и возвращает её целиком. 20 секунд на
+         * слабой сети не хватало, и приложение показывало «нет сети», хотя
+         * заказы уже были записаны.
+         */
+        private const val TIMEOUT_MS = 45_000
+
         /**
          * Веб-приложение Apps Script проекта «OrderControl таблица»
          * (см. doc/table-write.md). Меняется только новой сборкой.
@@ -130,6 +168,21 @@ class SheetWriteClient(private val endpointUrl: String = DEFAULT_ENDPOINT) {
         const val DEFAULT_ENDPOINT =
             "https://script.google.com/macros/s/AKfycbx--hHP_xxnAL-_Hth_RPK8Rt7n1COT6SlpdBIi8qolJVcuWbhKzWKt1fUp_YOMwkXp-A/exec"
     }
+}
+
+/**
+ * Причина обрыва коротко и по-русски.
+ *
+ * Оператору показывается рядом с «нет сети»: по ней видно, ждать ли
+ * восстановления связи, искать VPN или сообщать о блокировке.
+ */
+internal fun describe(error: IOException): String = when (error) {
+    is java.net.SocketTimeoutException -> "таймаут"
+    is java.net.UnknownHostException -> "адрес не найден"
+    is javax.net.ssl.SSLException -> "ошибка шифрования"
+    is java.net.ConnectException -> "соединение отклонено"
+    is java.net.SocketException -> "соединение сброшено"
+    else -> error.javaClass.simpleName
 }
 
 /** Строки из `written`/`duplicates`: адрес, строка и, с версии 5, колонка. */

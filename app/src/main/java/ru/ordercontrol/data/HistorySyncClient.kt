@@ -66,7 +66,9 @@ class HistorySyncClient(
     override suspend fun sync(operator: String, push: List<HistoryPushItem>): HistorySyncResult =
         withContext(Dispatchers.IO) {
             val response = try {
-                WebAppPost.post(endpointUrl, buildSyncBody(operator, push))
+                // Скрипт переписывает всю вкладку `history` и возвращает её
+                // целиком: 20 секунд на слабой сети не хватало.
+                WebAppPost.post(endpointUrl, buildSyncBody(operator, push), timeoutMs = TIMEOUT_MS)
             } catch (_: IOException) {
                 return@withContext HistorySyncResult.NoNetwork
             }
@@ -101,6 +103,11 @@ class HistorySyncClient(
         val accepted = parseAccepted(json.optJSONArray("accepted"))
 
         return HistorySyncResult.Success(rows = rows, accepted = accepted)
+    }
+
+    private companion object {
+        /** Ответ несёт всю вкладку истории: даём скрипту время её переписать. */
+        const val TIMEOUT_MS = 45_000
     }
 }
 
