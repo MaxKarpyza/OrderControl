@@ -69,7 +69,6 @@ object AppGraph {
         SheetWriteRepository(
             callDao = database.callRecordDao(),
             client = SheetWriteClient(),
-            sheets = sheets,
             addressBase = addressBase,
             history = historySync,
         )

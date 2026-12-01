@@ -16,3 +16,6 @@ keystore.properties
 /kotlin/
 /misc/
 /kotlinManifest.properties
+
+# Планы сессий ZCode
+.zcode/

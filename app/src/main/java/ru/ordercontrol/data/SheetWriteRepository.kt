@@ -96,22 +96,35 @@ internal suspend fun CallRecord.toSheetOrder(
  *
  * Порядок: отбираем заказы → отбрасываем дубли (и те, что приложение уже
  * писало вчера или сегодня, и повторы внутри одной партии) → пишем пачками
- * по вкладкам → перечитываем вкладки и закрываем только подтверждённые
- * адреса. Обрыв сети в середине не отменяет подтверждение уже записанного:
- * иначе те же заказы ушли бы в таблицу второй раз.
+ * по вкладкам → закрываем заказы по ответу скрипта: он возвращает адрес,
+ * строку и колонку каждой записанной и каждой пропущенной строки, перечитывать
+ * вкладки после записи не нужно. Обрыв сети в середине не отменяет
+ * подтверждение уже записанного: иначе те же заказы ушли бы в таблицу второй
+ * раз. Вторая линия защиты — скрипт: он не пишет пару «адрес + бутыли»,
+ * которая уже стоит во вкладке, поэтому повтор после остановки дублей не
+ * создаёт (скрипт версии 4).
+ *
+ * Первый запрос записи заодно несёт обмен общей историей (`operator` + `push`):
+ * один POST вместо двух. Скрипт старой версии поля `history` в ответе не
+ * вернёт — тогда, как и при пустой партии или ошибке записи, история
+ * синхронизируется отдельным запросом.
  */
 class SheetWriteRepository(
     private val callDao: CallRecordDao,
     private val client: SheetWriteClient,
-    private val sheets: SheetsClient,
     // В JVM-тестах базы адресов и истории нет: отправка подменяет швы ниже.
     private val addressBase: AddressBaseRepository? = null,
     private val history: HistorySyncRepository? = null,
     private val now: () -> Long = System::currentTimeMillis,
-    /** Швы для тестов: запись и перечитывание вкладки без настоящей сети. */
-    internal val writeTab: suspend (tab: String, orders: List<SheetWriteOrder>) -> SheetWriteResult =
-        { tab, orders -> client.write(tab, orders) },
-    internal val fetchTab: suspend (tab: String) -> SheetTab? = { sheets.fetchTabByName(it) },
+    /** Шов для тестов: запись вкладки без настоящей сети. */
+    internal val writeTab: suspend (
+        tab: String,
+        orders: List<SheetWriteOrder>,
+        operator: String?,
+        push: List<HistoryPushItem>,
+    ) -> SheetWriteResult = { tab, orders, operator, push ->
+        client.write(tab, orders, operator, push)
+    },
 ) {
 
     suspend fun send(onProgress: (SheetWriteProgress) -> Unit): SheetWriteOutcome {
@@ -144,37 +157,48 @@ class SheetWriteRepository(
             skipped = records.size - eligible.size,
         )
 
-        if (pending.isNotEmpty()) {
-            writeAndVerify(pending, outcome, onProgress)
-        }
+        val exchange = history?.pendingExchange()
+        val historyApplied = pending.isNotEmpty() && writeOrders(pending, exchange, outcome, onProgress)
 
-        // Заодно обмениваемся общей историей: таблицу в этот момент всё равно
-        // пишем и скачиваем. Ошибка обмена не должна заслонять итог записи.
-        runCatching { history?.sync() }
+        // История не обменялась в запросе записи — нечего было писать, старый
+        // скрипт или ошибка записи. Отдельный запрос, как раньше; ошибка
+        // обмена не должна заслонять итог записи.
+        if (!historyApplied) {
+            runCatching { history?.sync() }
+        }
 
         return outcome.toResult()
     }
 
-    private suspend fun writeAndVerify(
+    /** @return удался ли обмен историей, вложенный в первый запрос записи. */
+    private suspend fun writeOrders(
         pending: List<CallRecord>,
+        exchange: HistoryExchange?,
         outcome: MutableOutcome,
         onProgress: (SheetWriteProgress) -> Unit,
-    ) {
+    ): Boolean {
         val zone = ZoneId.systemDefault()
         val byTab = pending.groupBy { record ->
             SheetsClient.tabName(SheetTarget.date(record.incomingAt, record.deliveryDay, zone))
         }
 
         var done = 0
-        val writtenByTab = linkedMapOf<String, List<CallRecord>>()
+        var historyApplied = false
 
-        for ((tab, records) in byTab) {
+        for ((index, entry) in byTab.entries.withIndex()) {
+            val tab = entry.key
+            val records = entry.value
+            // Обмен историей едет в первом запросе: повторять его в каждом —
+            // лишняя работа, скрипт и так дедуплицирует по id.
+            val carried = if (index == 0) exchange else null
             onProgress(SheetWriteProgress(done = done, total = pending.size, address = records.first().deliveryAddress))
             val result = writeTab(
                 tab,
                 records.map { record ->
                     record.toSheetOrder { address -> addressBase?.find(address)?.district }
                 },
+                carried?.operator,
+                carried?.push ?: emptyList(),
             )
             done += records.size
 
@@ -182,7 +206,19 @@ class SheetWriteRepository(
                 is SheetWriteResult.Success -> {
                     outcome.tabs.add(tab)
                     outcome.written += result.written.size
-                    writtenByTab[tab] = records
+                    // Скрипт сам пропустил пары «адрес + бутыли», которые уже
+                    // стояли во вкладке (повторная отправка после обрыва):
+                    // их тоже считаем дублями.
+                    outcome.duplicates += result.duplicates.size
+                    closeConfirmed(tab, records, result.written + result.duplicates, outcome)
+
+                    if (carried != null && result.history != null) {
+                        history?.apply(
+                            carried,
+                            HistorySyncResult.Success(rows = result.history, accepted = result.accepted),
+                        )
+                        historyApplied = true
+                    }
                 }
 
                 is SheetWriteResult.TabMissing -> {
@@ -195,72 +231,49 @@ class SheetWriteRepository(
 
                 SheetWriteResult.NoNetwork -> {
                     outcome.errors.add("нет сети")
-                    // Записанные до обрыва вкладки всё равно подтверждаем:
-                    // без этого их записи остались бы открытыми и ушли бы
-                    // в таблицу второй раз.
-                    confirmWritten(writtenByTab, outcome)
-                    return
                 }
             }
         }
 
         onProgress(SheetWriteProgress(done = pending.size, total = pending.size, address = ""))
-        confirmWritten(writtenByTab, outcome)
+        return historyApplied
     }
 
     /**
-     * Перечитывает вкладки и закрывает только те записи, чей адрес реально
-     * нашёлся в листе. Ответ скрипта — не доказательство, лист — доказательство.
+     * Закрывает записи по ответу скрипта: адрес, строка и колонка каждой
+     * строки известны из `written`/`duplicates`, вкладку перечитывать не
+     * нужно — скрипт пишет сам и сам отчитывается о результате.
      */
-    private suspend fun confirmWritten(
-        writtenByTab: Map<String, List<CallRecord>>,
+    private suspend fun closeConfirmed(
+        tab: String,
+        records: List<CallRecord>,
+        rows: List<SheetWrittenRow>,
         outcome: MutableOutcome,
     ) {
-        var fetched = false
-        for ((tab, records) in writtenByTab) {
-            val rows = fetchTab(tab)?.rows
-            if (rows == null) {
-                outcome.errors.add("не удалось перечитать вкладку $tab")
-                outcome.notConfirmed.addAll(records.map { it.deliveryAddress })
+        val byAddress = rows.associateBy { AddressNormalizer.normalize(it.address) }
+        for (record in records) {
+            val row = byAddress[AddressNormalizer.normalize(record.deliveryAddress)]
+            if (row == null) {
+                outcome.notConfirmed.add(record.deliveryAddress)
                 continue
             }
-            fetched = true
-
-            val byAddress = rows.associateBy { AddressNormalizer.normalize(it.address) }
-            val byCompact = rows.associateBy { AddressNormalizer.compact(it.address) }
-
-            for (record in records) {
-                val address = record.deliveryAddress
-                val row = byAddress[AddressNormalizer.normalize(address)]
-                    ?: byCompact[AddressNormalizer.compact(address)]
-                if (row == null) {
-                    outcome.notConfirmed.add(address)
-                    continue
-                }
-                val closed = callDao.closeWrittenBySheet(
-                    id = record.id,
-                    at = now(),
-                    reason = CloseReason.SHEET,
-                    // Ключ той же формы, что у проверки: иначе собственная
-                    // запись не блокирует свою строку при следующей сверке.
-                    sheetKey = SheetOrderMatcher.rowKey(tab, row.rowIndex, row.column),
-                )
-                if (closed > 0) {
-                    outcome.confirmed += 1
-                }
+            val closed = callDao.closeWrittenBySheet(
+                id = record.id,
+                at = now(),
+                reason = CloseReason.SHEET,
+                // Ключ той же формы, что у проверки: иначе собственная
+                // запись не блокирует свою строку при следующей сверке.
+                sheetKey = SheetOrderMatcher.rowKey(tab, row.row, row.column),
+            )
+            if (closed > 0) {
+                outcome.confirmed += 1
             }
-        }
-
-        // Таблицу скачали: счётчик растёт, а на десятое скачивание
-        // обновляется база адресов.
-        if (fetched) {
-            addressBase?.onTableFetched()
         }
     }
 
     private class MutableOutcome(
         val total: Int,
-        val duplicates: Int,
+        var duplicates: Int,
         val skipped: Int,
     ) {
         var written: Int = 0

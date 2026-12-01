@@ -253,4 +253,43 @@ class HistorySyncRepositoryTest {
         callDao.add(closed(id = 1))
         repository.sync()
     }
+
+    @Test
+    fun `обмен, привезённый ответом на запись, применяется через apply`() = runTest {
+        val id = callDao.add(closed(id = 1))
+        val exchange = repository.pendingExchange()
+        assertEquals(1, exchange.push.size)
+
+        val other = SharedHistoryRow(
+            id = "опер_12-BCD:9:${now - 2_000}",
+            author = "опер_12-BCD",
+            phone = "+79990000009",
+            address = "Козыря 21-77",
+            district = null,
+            bottles = "1",
+            comment = "",
+            processedAt = now - 2_000,
+        )
+        val outcome = repository.apply(
+            exchange,
+            HistorySyncResult.Success(rows = listOf(other), accepted = setOf(exchange.push.single().id)),
+        )
+
+        assertEquals(1, outcome.pushed)
+        assertEquals(1, outcome.received)
+        assertEquals(now, callDao.byId(id)?.historySentAt)
+        assertEquals("опер_12-BCD:9:${now - 2_000}", sharedDao.all().single().remoteId)
+    }
+
+    @Test
+    fun `apply со старым скриптом сообщает о развёртывании и ничего не меняет`() = runTest {
+        val id = callDao.add(closed(id = 1))
+        val exchange = repository.pendingExchange()
+
+        val outcome = repository.apply(exchange, HistorySyncResult.Unsupported)
+
+        assertTrue(outcome.outdatedScript)
+        assertNull(callDao.byId(id)?.historySentAt)
+        assertTrue(sharedDao.all().isEmpty())
+    }
 }

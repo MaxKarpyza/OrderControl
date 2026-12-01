@@ -96,38 +96,50 @@ class HistorySyncClient(
         // Скрипт без общей истории отвечает ok и без поля history: значит,
         // развёртывание ещё старое.
         val array = json.optJSONArray("history") ?: return HistorySyncResult.Unsupported
-        val rows = buildList {
-            for (index in 0 until array.length()) {
-                val row = array.optJSONObject(index) ?: continue
-                val id = row.optString("id").trim()
-                val phone = row.optString("phone").trim()
-                if (id.isEmpty() || phone.isEmpty()) continue
-                add(
-                    SharedHistoryRow(
-                        id = id,
-                        author = row.optString("author").trim(),
-                        phone = phone,
-                        address = row.optString("address").trim(),
-                        district = row.optString("district").trim().takeIf { it.isNotEmpty() },
-                        bottles = row.optString("bottles").trim(),
-                        comment = row.optString("comment").trim(),
-                        processedAt = row.optLong("processedAt"),
-                    ),
-                )
-            }
-        }
+        val rows = parseHistoryRows(array)
 
-        val accepted = json.optJSONArray("accepted")?.let { array ->
-            buildSet {
-                for (index in 0 until array.length()) {
-                    array.optString(index).takeIf { it.isNotEmpty() }?.let { add(it) }
-                }
-            }
-        }.orEmpty()
+        val accepted = parseAccepted(json.optJSONArray("accepted"))
 
         return HistorySyncResult.Success(rows = rows, accepted = accepted)
     }
 }
+
+/**
+ * Строки вкладки `history` из ответа скрипта.
+ *
+ * Общие правила для обоих клиентов (запись заказов и обмен историей отвечают
+ * одним форматом): строки без `id` или `phone` пропускаются, пустой
+ * `district` — это «района нет».
+ */
+internal fun parseHistoryRows(array: JSONArray): List<SharedHistoryRow> = buildList {
+    for (index in 0 until array.length()) {
+        val row = array.optJSONObject(index) ?: continue
+        val id = row.optString("id").trim()
+        val phone = row.optString("phone").trim()
+        if (id.isEmpty() || phone.isEmpty()) continue
+        add(
+            SharedHistoryRow(
+                id = id,
+                author = row.optString("author").trim(),
+                phone = phone,
+                address = row.optString("address").trim(),
+                district = row.optString("district").trim().takeIf { it.isNotEmpty() },
+                bottles = row.optString("bottles").trim(),
+                comment = row.optString("comment").trim(),
+                processedAt = row.optLong("processedAt"),
+            ),
+        )
+    }
+}
+
+/** Принятые id из ответа скрипта. */
+internal fun parseAccepted(array: JSONArray?): Set<String> = array?.let { accepted ->
+    buildSet {
+        for (index in 0 until accepted.length()) {
+            accepted.optString(index).takeIf { it.isNotEmpty() }?.let { add(it) }
+        }
+    }
+}.orEmpty()
 
 /**
  * Тело POST-запроса на обмен историей.

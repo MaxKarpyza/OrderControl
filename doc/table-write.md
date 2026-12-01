@@ -7,10 +7,12 @@
 Тот же скрипт обслуживает **общую историю операторов** — вкладку `history`
 (см. [history-sync.md](history-sync.md)).
 
-## Текущее развёртывание (18.11.2026)
+## Текущее развёртывание (01.12.2026)
 
 - Проект Apps Script: **OrderControl таблица** (автономный, не связан с чужими
   скриптами таблицы).
+- Последняя выкладка: 01.12.2026 — версия скрипта `5` (обмен историей в запросе
+  записи, `duplicates` — список с номерами строк).
 - URL веб-приложения:
   `https://script.google.com/macros/s/AKfycbx--hHP_xxnAL-_Hth_RPK8Rt7n1COT6SlpdBIi8qolJVcuWbhKzWKt1fUp_YOMwkXp-A/exec`
 - Доступ: «Все», запуск от имени владельца. Токена нет — URL и есть пароль.
@@ -19,10 +21,19 @@
   `POST` с несуществующей вкладкой возвращает `tab_not_found`.
 - `version` — версия **скрипта**, которую он сам сообщает в ответе. Не путать с
   номером версии проекта в «Управлении развертываниями»: там счётчик свой
-  (после выкладки 18.11.2026 он равен 5).
+  (после выкладки 01.12.2026 он равен 7).
   - `1` — район в таблицу не пишется;
   - `2` — район пишется в колонку `M`;
-  - `3` — общая история операторов (`action: "sync"`, вкладка `history`).
+  - `3` — общая история операторов (`action: "sync"`, вкладка `history`);
+  - `4` — дедупликация заказов: строка с тем же адресом и количеством
+    бутылей, что уже стоит во вкладке, второй раз не пишется. Нужна, чтобы
+    повторная отправка после остановки на плохой связи не создавала дубли
+    (см. `written`/`duplicates` в ответе ниже).
+  - `5` — запрос записи может нести заодно обмен историей (`operator` + `push`
+    в том же POST): один запрос вместо двух. `duplicates` стал списком
+    `{address, row, column}` вместо счётчика, у `written` добавилось `column`
+    — приложение подтверждает адреса по ответу скрипта и больше не
+    перечитывает вкладки после записи.
 
 URL зашит в приложении константой: менять — только новой сборкой.
 
@@ -32,6 +43,11 @@ URL зашит в приложении константой: менять — т
 количество бутылей в `J`, комментарий в `L`, район в `M`. Колонку `K` (цена,
 формула) не трогает — её считает формула. Строки добавляются после последней
 заполненной строки блока с отступом в 5 пустых строк.
+
+Перед записью скрипт проверяет, что пары «адрес + бутыли» ещё нет во вкладке
+(адрес сравнивается после нормализации: нижний регистр и схлопнутые пробелы).
+Уже стоящая пара не пишется второй раз и попадает в `duplicates` ответа —
+повторная отправка после обрыва или остановки не создаёт дублей.
 
 **История.** На `action: "sync"` принимает свои обработанные записи, отдаёт
 всё, что накопилось у других операторов, и удаляет строки старше двух суток.
@@ -66,10 +82,12 @@ URL зашит в приложении константой: менять — т
 **Развернуть → Управление развёртываниями → карандаш → Версия: Новая версия →
 Развернуть**. URL остаётся прежним.
 
-Так обновлялся скрипт 15.11.2026 (район в колонке `M`, версия 2) и 18.11.2026
-(общая история операторов, версия 3). До обновления на версию 3 приложение
-пишет заказы как обычно, но общая история не работает: вкладка «История»
-показывает только свои записи и сообщает, что скрипт не обновлён.
+Так обновлялся скрипт 15.11.2026 (район в колонке `M`, версия 2), 18.11.2026
+(общая история операторов, версия 3), 30.11.2026 (дедупликация заказов,
+версия 4) и 01.12.2026 (история в запросе записи, версия 5). До обновления на
+версию 3 приложение пишет заказы как обычно, но общая история не работает:
+вкладка «История» показывает только свои записи и сообщает, что скрипт не
+обновлён.
 
 ## Что принимает скрипт
 
@@ -88,6 +106,18 @@ URL зашит в приложении константой: менять — т
       "district": "Начальный центр",
       "otherDay": false
     }
+  ],
+  "operator": "опер_37-A3F",
+  "push": [
+    {
+      "id": "опер_37-A3F:12:1699999999999",
+      "phone": "+79860020200",
+      "address": "Малахова 1-62",
+      "district": "Начальный центр",
+      "bottles": "2",
+      "comment": "звони",
+      "processedAt": 1699999999999
+    }
   ]
 }
 ```
@@ -97,7 +127,10 @@ URL зашит в приложении константой: менять — т
   хранится строкой);
 - `comment` — уже собранный текст, включая телефон, если оператор его добавил;
 - `district` — район доставки в колонку `M`;
-- `otherDay` — заказ на «другой день»: строку скрипт закрашивает цветом.
+- `otherDay` — заказ на «другой день»: строку скрипт закрашивает цветом;
+- `operator` и `push` — необязательные (скрипт версии 5): заодно с записью
+  приложение обменивается общей историей, формат как у `action: "sync"`
+  ниже. Старое приложение эти поля не шлёт — скрипт работает как раньше.
 
 Ответ:
 
@@ -105,9 +138,23 @@ URL зашит в приложении константой: менять — т
 {
   "ok": true,
   "tab": "14.11.26",
-  "written": [{ "address": "Малахова 1-62", "row": 16 }]
+  "written": [{ "address": "Малахова 1-62", "row": 16, "column": 8 }],
+  "duplicates": [{ "address": "Малахова 1-62", "row": 16, "column": 8 }],
+  "accepted": ["опер_37-A3F:12:1699999999999"],
+  "history": []
 }
 ```
+
+- `written` — что записано: адрес, строка и 0-based колонка блока (`8` —
+  колонка `I`). Приложение подтверждает заказы по этому списку, вкладку
+  после записи не перечитывает;
+- `duplicates` — что пропущено: такая пара «адрес + бутыли» уже стоит во
+  вкладке. Список с номерами строк — приложение закрывает и эти заказы
+  (писала их предыдущая, прерванная отправка). У скрипта версии 4 поле —
+  число, у более старых его нет;
+- `accepted` и `history` — только если в запросе были `operator`/`push`
+  (версия 5); формат тот же, что у обмена историей. Нет полей — скрипт
+  старый, приложение обменивается историей отдельным запросом.
 
 Ошибки: `no_body`, `bad_json`, `no_tab`, `tab_not_found`, `busy`.
 
@@ -218,7 +265,7 @@ function doGet() {
   return respond({
     ok: true,
     service: "ordercontrol",
-    version: 3,
+    version: 5,
     historyTab: !!ss.getSheetByName(HISTORY_TAB),
     tabs: tabs,
   });
@@ -248,35 +295,65 @@ function doPost(e) {
     if (action !== "write") {
       return respond({ ok: false, error: "unknown_action" });
     }
-    return writeOrders(body);
+    var payload = writeOrders(body);
+    // Запись заказов может нести заодно обмен историей (operator + push):
+    // приложение делает один запрос вместо двух. Отсутствие поля history в
+    // ответе для приложения означает «скрипт старый, история не обменялась».
+    if (payload.ok && (body.operator !== undefined || Array.isArray(body.push))) {
+      var exchange = exchangeHistory(body);
+      payload.accepted = exchange.accepted;
+      payload.history = exchange.rows;
+    }
+    return respond(payload);
   } finally {
     lock.releaseLock();
   }
 }
 
+// Возвращает объект ответа, а не ContentService: doPost добавляет к нему
+// результат обмена историей, если запрос его нёс.
 function writeOrders(body) {
   var tabName = String(body.tab || "").trim();
   if (!tabName) {
-    return respond({ ok: false, error: "no_tab" });
+    return { ok: false, error: "no_tab" };
   }
   var orders = Array.isArray(body.orders) ? body.orders : [];
 
   var sheet = SpreadsheetApp.openById(SPREADSHEET_ID).getSheetByName(tabName);
   if (!sheet) {
-    return respond({ ok: false, error: "tab_not_found", tab: tabName });
+    return { ok: false, error: "tab_not_found", tab: tabName };
   }
   if (orders.length === 0) {
-    return respond({ ok: true, tab: tabName, written: [] });
+    return { ok: true, tab: tabName, written: [] };
   }
 
   var last = lastFilledRow(sheet);
   var firstRow = last === 0 ? 1 : last + GAP_ROWS + 1;
+
+  // Ключи уже стоящих заказов: «нормализованный адрес|бутыли» → номер строки.
+  // Повтор такой пары не пишем — иначе повторная отправка после обрыва
+  // создаёт дубли. Номер строки нужен ответу: приложение по нему закрывает
+  // свой заказ без перечитывания вкладки.
+  var existingKeys = {};
+  if (last > 0) {
+    var block = sheet.getRange(1, COL_ADDRESS, last, 2).getValues();
+    for (var e = 0; e < block.length; e++) {
+      var existingAddress = String(block[e][0] || "").trim();
+      if (!existingAddress) {
+        continue;
+      }
+      existingKeys[orderKey(existingAddress, block[e][1])] = e + 1;
+    }
+  }
 
   var values = [];
   var comments = [];
   var districts = [];
   var written = [];
   var otherDayRows = [];
+  // Дубли — не счётчик, а список с номерами строк: приложение закрывает
+  // и их, не перечитывая вкладку.
+  var duplicates = [];
 
   for (var i = 0; i < orders.length; i++) {
     var order = orders[i] || {};
@@ -284,6 +361,16 @@ function writeOrders(body) {
     if (!address) {
       continue;
     }
+    var key = orderKey(address, order.bottles);
+    if (existingKeys[key]) {
+      duplicates.push({
+        address: address,
+        row: existingKeys[key],
+        column: COL_ADDRESS - 1,
+      });
+      continue;
+    }
+    existingKeys[key] = firstRow + values.length;
     var row = firstRow + values.length;
     values.push([address, bottlesValue(order.bottles)]);
     comments.push([String(order.comment || "").trim()]);
@@ -291,7 +378,7 @@ function writeOrders(body) {
     if (order.otherDay === true) {
       otherDayRows.push(row);
     }
-    written.push({ address: address, row: row });
+    written.push({ address: address, row: row, column: COL_ADDRESS - 1 });
   }
 
   if (values.length > 0) {
@@ -314,7 +401,23 @@ function writeOrders(body) {
     }
   }
 
-  return respond({ ok: true, tab: tabName, written: written });
+  return {
+    ok: true,
+    tab: tabName,
+    written: written,
+    duplicates: duplicates,
+  };
+}
+
+// Ключ заказа для проверки дублей: нормализованный адрес и количество
+// бутылей. Нормализация считает «Малахова 1-62» и «Малахова 1 -62» одним
+// адресом: то же поле пишут разные сборки приложения.
+function orderKey(address, bottles) {
+  var normalizedAddress = String(address || "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+  return normalizedAddress + "|" + bottlesValue(bottles);
 }
 
 function syncHistory(body) {

@@ -21,6 +21,21 @@ data class HistorySyncOutcome(
 )
 
 /**
+ * Подготовленный обмен историей, который можно вложить в другой запрос —
+ * например, в запись заказов: приложение шлёт один POST вместо двух.
+ */
+data class HistoryExchange(
+    /** Подпись оператора для вкладки `history`. */
+    val operator: String,
+    /** Свои записи, которые ещё не уходили в общую историю. */
+    val push: List<HistoryPushItem>,
+    /** Идентификатор оператора: по префиксу свои строки отличают от чужих. */
+    internal val operatorId: String,
+    /** Отправленные записи по их id в запросе — для отметки отправленными. */
+    internal val recordIds: Map<String, Long>,
+)
+
+/**
  * Синхронизация истории обработанных заказов между операторами.
  *
  * Своя история остаётся в [CallRecord]: сюда попадают только чужие строки.
@@ -43,16 +58,95 @@ class HistorySyncRepository(
 
     suspend fun sync(): HistorySyncOutcome = mutex.withLock {
         val syncedAt = now()
-        val operator = operators.operator()
-        val (ids, push) = pendingPush(operator)
+        val exchange = pendingExchange()
+        applyLocked(exchange, client.sync(operator = exchange.operator, push = exchange.push))
+    }
 
-        when (val result = client.sync(operator = operator.displayName, push = push)) {
+    /**
+     * Выгрузка своей истории: отправляет в общую вкладку адреса, которые
+     * ещё туда не уходили, и ничего не забирает.
+     *
+     * Отличие от [sync] — только в направлении: чужие записи не
+     * запрашиваются и не показываются, поэтому локальная копия общей истории
+     * остаётся прежней. Ручные заказы без телефона не выгружаются: скрипт
+     * такие строки отбрасывает.
+     */
+    suspend fun export(): HistorySyncOutcome = mutex.withLock {
+        val exportedAt = now()
+        val exchange = pendingExchange()
+
+        // Нечего выгружать — не тревожим сеть.
+        if (exchange.push.isEmpty()) return@withLock HistorySyncOutcome(pushed = 0, received = 0)
+
+        when (val result = client.sync(operator = exchange.operator, push = exchange.push)) {
+            is HistorySyncResult.Success ->
+                HistorySyncOutcome(
+                    pushed = acknowledge(exchange.recordIds, result.accepted, exportedAt),
+                    received = 0,
+                )
+
+            HistorySyncResult.Unsupported -> HistorySyncOutcome(
+                pushed = 0,
+                received = 0,
+                outdatedScript = true,
+            )
+
+            HistorySyncResult.NoNetwork -> HistorySyncOutcome(
+                pushed = 0,
+                received = 0,
+                error = "нет сети",
+            )
+
+            is HistorySyncResult.Failure -> HistorySyncOutcome(
+                pushed = 0,
+                received = 0,
+                error = result.reason,
+            )
+        }
+    }
+
+    /**
+     * Обмен, готовый к вложению в запрос записи заказов: приложение шлёт
+     * один POST вместо двух. Сам по себе ничего не меняет — применить ответ
+     * надо через [apply].
+     */
+    suspend fun pendingExchange(): HistoryExchange {
+        val operator = operators.operator()
+        val since = now() - RETENTION_MS
+        val pending = callDao.unsentToHistory(reasons = CloseReason.HISTORY_REASONS, since = since)
+        val records = pending.associateBy { record ->
+            pushId(operator.id, record.id, record.processedAt ?: record.incomingAt)
+        }
+        return HistoryExchange(
+            operator = operator.displayName,
+            push = records.map { (id, record) -> record.toPushItem(id) },
+            operatorId = operator.id,
+            recordIds = records.mapValues { it.value.id },
+        )
+    }
+
+    /**
+     * Применяет результат обмена, привезённого ответом на другой запрос
+     * (запись заказов): чужие строки — в локальную копию, свои — отмечаются
+     * отправленными по [HistorySyncResult.Success.accepted].
+     */
+    suspend fun apply(exchange: HistoryExchange, result: HistorySyncResult): HistorySyncOutcome =
+        mutex.withLock { applyLocked(exchange, result) }
+
+    /** Без замка: [sync] уже под ним, а [apply] берёт его сам. */
+    private suspend fun applyLocked(
+        exchange: HistoryExchange,
+        result: HistorySyncResult,
+    ): HistorySyncOutcome {
+        val syncedAt = now()
+
+        return when (result) {
             is HistorySyncResult.Success -> {
                 // Таблица подтвердила: эти строки больше не нужно отправлять.
-                val pushed = acknowledge(ids, result.accepted, syncedAt)
+                val pushed = acknowledge(exchange.recordIds, result.accepted, syncedAt)
 
                 // Свои строки из таблицы не показываем: по ним есть своя история.
-                val others = result.rows.filterNot { it.id.startsWith("${operator.id}:") }
+                val others = result.rows.filterNot { it.id.startsWith("${exchange.operatorId}:") }
                 sharedDao.replaceAll(others.map { it.toEntry(syncedAt) })
 
                 HistorySyncOutcome(pushed = pushed, received = others.size)
@@ -76,57 +170,6 @@ class HistorySyncRepository(
                 error = result.reason,
             )
         }
-    }
-
-    /**
-     * Выгрузка своей истории: отправляет в общую вкладку адреса, которые
-     * ещё туда не уходили, и ничего не забирает.
-     *
-     * Отличие от [sync] — только в направлении: чужие записи не
-     * запрашиваются и не показываются, поэтому локальная копия общей истории
-     * остаётся прежней. Ручные заказы без телефона не выгружаются: скрипт
-     * такие строки отбрасывает.
-     */
-    suspend fun export(): HistorySyncOutcome = mutex.withLock {
-        val exportedAt = now()
-        val operator = operators.operator()
-        val (ids, push) = pendingPush(operator)
-
-        // Нечего выгружать — не тревожим сеть.
-        if (push.isEmpty()) return@withLock HistorySyncOutcome(pushed = 0, received = 0)
-
-        when (val result = client.sync(operator = operator.displayName, push = push)) {
-            is HistorySyncResult.Success ->
-                HistorySyncOutcome(pushed = acknowledge(ids, result.accepted, exportedAt), received = 0)
-
-            HistorySyncResult.Unsupported -> HistorySyncOutcome(
-                pushed = 0,
-                received = 0,
-                outdatedScript = true,
-            )
-
-            HistorySyncResult.NoNetwork -> HistorySyncOutcome(
-                pushed = 0,
-                received = 0,
-                error = "нет сети",
-            )
-
-            is HistorySyncResult.Failure -> HistorySyncOutcome(
-                pushed = 0,
-                received = 0,
-                error = result.reason,
-            )
-        }
-    }
-
-    /** Свои записи, которые ещё не уходили в общую историю: id строки и сама строка. */
-    private suspend fun pendingPush(operator: Operator): Pair<Map<String, Long>, List<HistoryPushItem>> {
-        val since = now() - RETENTION_MS
-        val pending = callDao.unsentToHistory(reasons = CloseReason.HISTORY_REASONS, since = since)
-        val records = pending.associateBy { record ->
-            pushId(operator.id, record.id, record.processedAt ?: record.incomingAt)
-        }
-        return records.mapValues { it.value.id } to records.map { (id, record) -> record.toPushItem(id) }
     }
 
     /** @return сколько записей таблица подтвердила и которые теперь отмечены отправленными. */
