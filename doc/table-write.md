@@ -11,7 +11,7 @@
 
 - Проект Apps Script: **OrderControl таблица** (автономный, не связан с чужими
   скриптами таблицы).
-- Последняя выкладка: 01.12.2026 — версия скрипта `5` (обмен историей в запросе
+- Последняя выкладка: 01.12.2026 — версия скрипта `6` (журнал выполнения).
   записи, `duplicates` — список с номерами строк).
 - URL веб-приложения:
   `https://script.google.com/macros/s/AKfycbx--hHP_xxnAL-_Hth_RPK8Rt7n1COT6SlpdBIi8qolJVcuWbhKzWKt1fUp_YOMwkXp-A/exec`
@@ -21,7 +21,7 @@
   `POST` с несуществующей вкладкой возвращает `tab_not_found`.
 - `version` — версия **скрипта**, которую он сам сообщает в ответе. Не путать с
   номером версии проекта в «Управлении развертываниями»: там счётчик свой
-  (после выкладки 01.12.2026 он равен 7).
+  (после выкладки 01.12.2026 он равен 8).
   - `1` — район в таблицу не пишется;
   - `2` — район пишется в колонку `M`;
   - `3` — общая история операторов (`action: "sync"`, вкладка `history`);
@@ -34,6 +34,9 @@
     `{address, row, column}` вместо счётчика, у `written` добавилось `column`
     — приложение подтверждает адреса по ответу скрипта и больше не
     перечитывает вкладки после записи.
+  - `6` — в журнал выполнения пишется, что пришло и что скрипт записал
+    (`POST action=… tab=… orders=…`, затем `write result …`). Нужно для
+    разбора жалоб «не записалось»: на телефоне видно только «нет сети».
 
 URL зашит в приложении константой: менять — только новой сборкой.
 
@@ -265,7 +268,7 @@ function doGet() {
   return respond({
     ok: true,
     service: "ordercontrol",
-    version: 5,
+    version: 6,
     historyTab: !!ss.getSheetByName(HISTORY_TAB),
     tabs: tabs,
   });
@@ -289,6 +292,15 @@ function doPost(e) {
     }
 
     var action = String(body.action || "write").trim();
+    // Журнал выполнения — единственное место, где видно, что реально пришло:
+    // приложение на своей стороне видит только «нет сети».
+    Logger.log(
+      "POST action=" + action +
+        " tab=" + String(body.tab || "") +
+        " orders=" + (Array.isArray(body.orders) ? body.orders.length : 0) +
+        " push=" + (Array.isArray(body.push) ? body.push.length : 0) +
+        " operator=" + String(body.operator || ""),
+    );
     if (action === "sync") {
       return syncHistory(body);
     }
@@ -296,6 +308,12 @@ function doPost(e) {
       return respond({ ok: false, error: "unknown_action" });
     }
     var payload = writeOrders(body);
+    Logger.log(
+      "write result ok=" + payload.ok +
+        " error=" + String(payload.error || "") +
+        " written=" + (payload.written ? payload.written.length : 0) +
+        " duplicates=" + (payload.duplicates ? payload.duplicates.length : 0),
+    );
     // Запись заказов может нести заодно обмен историей (operator + push):
     // приложение делает один запрос вместо двух. Отсутствие поля history в
     // ответе для приложения означает «скрипт старый, история не обменялась».
