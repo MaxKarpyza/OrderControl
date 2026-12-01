@@ -70,7 +70,6 @@ object AppGraph {
             callDao = database.callRecordDao(),
             client = SheetWriteClient(),
             addressBase = addressBase,
-            history = historySync,
         )
     }
 

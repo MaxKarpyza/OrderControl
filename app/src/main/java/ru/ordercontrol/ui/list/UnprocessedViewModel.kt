@@ -225,10 +225,10 @@ class UnprocessedViewModel(application: Application) : AndroidViewModel(applicat
      * в таблицу. Пауза нужна, чтобы отметка нескольких записей подряд
      * обошлась одним запросом.
      */
-    private fun syncSharedHistory() {
+    private fun syncSharedHistory(immediately: Boolean = false) {
         historySyncJob?.cancel()
         historySyncJob = viewModelScope.launch {
-            delay(HISTORY_SYNC_DELAY_MS)
+            if (!immediately) delay(HISTORY_SYNC_DELAY_MS)
             runCatching { AppGraph.historySync.sync() }
         }
     }
@@ -399,6 +399,12 @@ class UnprocessedViewModel(application: Application) : AndroidViewModel(applicat
             } finally {
                 writeProgress = null
                 WidgetRefresh.updateAll(context)
+            }
+            // Историю отправляем отдельным запросом уже после записи и в
+            // фоне: скрипт переписывает всю вкладку `history`, и в запросе
+            // записи это заметно удлиняло ожидание.
+            if (writePhase == SheetWritePhase.Done) {
+                syncSharedHistory(immediately = true)
             }
         }
     }

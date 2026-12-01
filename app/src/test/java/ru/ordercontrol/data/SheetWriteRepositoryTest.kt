@@ -32,18 +32,11 @@ class SheetWriteRepositoryTest {
         )
 
     private fun repository(
-        writeTab: suspend (
-            tab: String,
-            orders: List<SheetWriteOrder>,
-            operator: String?,
-            push: List<HistoryPushItem>,
-        ) -> SheetWriteResult,
-        history: HistorySyncRepository? = null,
+        writeTab: suspend (tab: String, orders: List<SheetWriteOrder>) -> SheetWriteResult,
     ) = SheetWriteRepository(
         callDao = callDao,
         client = SheetWriteClient(),
         addressBase = null,
-        history = history,
         writeTab = writeTab,
     )
 
@@ -57,7 +50,7 @@ class SheetWriteRepositoryTest {
         var calls = 0
         var writtenTab: String? = null
         val outcome = repository(
-            writeTab = { tab, orders, _, _ ->
+            writeTab = { tab, orders ->
                 calls += 1
                 if (calls == 1) {
                     writtenTab = tab
@@ -87,7 +80,7 @@ class SheetWriteRepositoryTest {
 
         var writtenTab: String? = null
         repository(
-            writeTab = { tab, orders, _, _ ->
+            writeTab = { tab, orders ->
                 writtenTab = tab
                 SheetWriteResult.Success(tab, orders.map { SheetWrittenRow(it.address, 1, column = 1) })
             },
@@ -120,7 +113,7 @@ class SheetWriteRepositoryTest {
 
         val sent = mutableListOf<List<SheetWriteOrder>>()
         val outcome = repository(
-            writeTab = { _, orders, _, _ ->
+            writeTab = { _, orders ->
                 sent.add(orders)
                 SheetWriteResult.Success("tab", orders.map { SheetWrittenRow(it.address, 1, column = 1) })
             },
@@ -142,7 +135,7 @@ class SheetWriteRepositoryTest {
 
         // Скрипт пропустил заказ: такая пара уже стоит во вкладке.
         val outcome = repository(
-            writeTab = { tab, orders, _, _ ->
+            writeTab = { tab, orders ->
                 SheetWriteResult.Success(
                     tab,
                     written = emptyList(),
@@ -159,95 +152,18 @@ class SheetWriteRepositoryTest {
     }
 
     @Test
-    fun `история едет в первом запросе и применяется из ответа`() = runTest {
+    fun `запись не трогает общую историю`() = runTest {
         callDao.add(record(1, "Артема 114", at = 200))
-        callDao.add(record(2, "Кирова 5", at = 100, day = DeliveryDay.TOMORROW))
 
-        val sharedDao = FakeSharedHistoryDao()
-        val syncer = FakeHistorySyncer(HistorySyncResult.Success(emptyList(), emptySet()))
-        val history = HistorySyncRepository(
-            callDao = callDao,
-            sharedDao = sharedDao,
-            client = syncer,
-            operators = FakeOperatorProvider(Operator(id = "опер_37-A3F", name = null)),
-        )
-
-        val operators = mutableListOf<String?>()
-        val foreign = SharedHistoryRow(
-            id = "опер_12-BCD:9:1699999999000",
-            author = "опер_12-BCD",
-            phone = "+79990000009",
-            address = "Козыря 21-77",
-            district = null,
-            bottles = "1",
-            comment = "",
-            processedAt = 1699999999000,
-        )
         val outcome = repository(
-            writeTab = { tab, orders, operator, _ ->
-                operators.add(operator)
-                // История привозит чужие строки только в первом ответе.
-                if (operators.size == 1) {
-                    SheetWriteResult.Success(
-                        tab,
-                        orders.map { SheetWrittenRow(it.address, 1, column = 1) },
-                        history = listOf(foreign),
-                    )
-                } else {
-                    SheetWriteResult.Success(tab, orders.map { SheetWrittenRow(it.address, 2, column = 1) })
-                }
-            },
-            history = history,
-        ).send { }
-
-        // Обмен вложен только в первый запрос; отдельного обмена не было.
-        assertEquals("опер_37-A3F", operators.first())
-        assertEquals(null, operators.last())
-        assertNull(syncer.lastOperator)
-        // Чужая строка легла в локальную копию истории.
-        assertEquals("опер_12-BCD:9:1699999999000", sharedDao.all().single().remoteId)
-        assertEquals(2, outcome.confirmed)
-    }
-
-    @Test
-    fun `ответ без истории уходит в отдельный обмен`() = runTest {
-        callDao.add(record(1, "Артема 114", at = 200))
-
-        val sharedDao = FakeSharedHistoryDao()
-        val syncer = FakeHistorySyncer(
-            HistorySyncResult.Success(
-                rows = listOf(
-                    SharedHistoryRow(
-                        id = "опер_12-BCD:9:1699999999000",
-                        author = "опер_12-BCD",
-                        phone = "+79990000009",
-                        address = "Козыря 21-77",
-                        district = null,
-                        bottles = "1",
-                        comment = "",
-                        processedAt = 1699999999000,
-                    ),
-                ),
-                accepted = emptySet(),
-            ),
-        )
-        val history = HistorySyncRepository(
-            callDao = callDao,
-            sharedDao = sharedDao,
-            client = syncer,
-            operators = FakeOperatorProvider(Operator(id = "опер_37-A3F", name = null)),
-        )
-
-        repository(
-            // Скрипт версии 4: history в ответе нет.
-            writeTab = { tab, orders, _, _ ->
+            writeTab = { tab, orders ->
                 SheetWriteResult.Success(tab, orders.map { SheetWrittenRow(it.address, 1, column = 1) })
             },
-            history = history,
         ).send { }
 
-        // Старый скрипт — история синхронизируется отдельным запросом.
-        assertNotNull(syncer.lastOperator)
-        assertEquals("опер_12-BCD:9:1699999999000", sharedDao.all().single().remoteId)
+        // Запрос записи должен оставаться коротким: историю экран отправляет
+        // отдельным запросом в фоне, поэтому здесь она не меняется.
+        assertEquals(1, outcome.confirmed)
+        assertEquals(0, outcome.errors.size)
     }
 }

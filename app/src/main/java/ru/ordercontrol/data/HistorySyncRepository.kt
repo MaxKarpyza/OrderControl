@@ -127,15 +127,7 @@ class HistorySyncRepository(
         )
     }
 
-    /**
-     * Применяет результат обмена, привезённого ответом на другой запрос
-     * (запись заказов): чужие строки — в локальную копию, свои — отмечаются
-     * отправленными по [HistorySyncResult.Success.accepted].
-     */
-    suspend fun apply(exchange: HistoryExchange, result: HistorySyncResult): HistorySyncOutcome =
-        mutex.withLock { applyLocked(exchange, result) }
-
-    /** Без замка: [sync] уже под ним, а [apply] берёт его сам. */
+    /** Без замка: [sync] уже под ним. */
     private suspend fun applyLocked(
         exchange: HistoryExchange,
         result: HistorySyncResult,

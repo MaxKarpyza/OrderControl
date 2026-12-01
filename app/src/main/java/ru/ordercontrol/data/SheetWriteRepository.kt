@@ -104,27 +104,18 @@ internal suspend fun CallRecord.toSheetOrder(
  * которая уже стоит во вкладке, поэтому повтор после остановки дублей не
  * создаёт (скрипт версии 4).
  *
- * Первый запрос записи заодно несёт обмен общей историей (`operator` + `push`):
- * один POST вместо двух. Скрипт старой версии поля `history` в ответе не
- * вернёт — тогда, как и при пустой партии или ошибке записи, история
- * синхронизируется отдельным запросом.
+ * Общей историей здесь не занимаемся: запрос записи должен быть коротким.
+ * Историю отправляет экран после записи отдельным запросом в фоне.
  */
 class SheetWriteRepository(
     private val callDao: CallRecordDao,
     private val client: SheetWriteClient,
-    // В JVM-тестах базы адресов и истории нет: отправка подменяет швы ниже.
+    // В JVM-тестах базы адресов нет: отправка подменяет шов ниже.
     private val addressBase: AddressBaseRepository? = null,
-    private val history: HistorySyncRepository? = null,
     private val now: () -> Long = System::currentTimeMillis,
     /** Шов для тестов: запись вкладки без настоящей сети. */
-    internal val writeTab: suspend (
-        tab: String,
-        orders: List<SheetWriteOrder>,
-        operator: String?,
-        push: List<HistoryPushItem>,
-    ) -> SheetWriteResult = { tab, orders, operator, push ->
-        client.write(tab, orders, operator, push)
-    },
+    internal val writeTab: suspend (tab: String, orders: List<SheetWriteOrder>) -> SheetWriteResult =
+        { tab, orders -> client.write(tab, orders) },
 ) {
 
     suspend fun send(onProgress: (SheetWriteProgress) -> Unit): SheetWriteOutcome {
@@ -157,48 +148,34 @@ class SheetWriteRepository(
             skipped = records.size - eligible.size,
         )
 
-        val exchange = history?.pendingExchange()
-        val historyApplied = pending.isNotEmpty() && writeOrders(pending, exchange, outcome, onProgress)
-
-        // История не обменялась в запросе записи — нечего было писать, старый
-        // скрипт или ошибка записи. Отдельный запрос, как раньше; ошибка
-        // обмена не должна заслонять итог записи.
-        if (!historyApplied) {
-            runCatching { history?.sync() }
+        if (pending.isNotEmpty()) {
+            writeOrders(pending, outcome, onProgress)
         }
 
         return outcome.toResult()
     }
 
-    /** @return удался ли обмен историей, вложенный в первый запрос записи. */
     private suspend fun writeOrders(
         pending: List<CallRecord>,
-        exchange: HistoryExchange?,
         outcome: MutableOutcome,
         onProgress: (SheetWriteProgress) -> Unit,
-    ): Boolean {
+    ) {
         val zone = ZoneId.systemDefault()
         val byTab = pending.groupBy { record ->
             SheetsClient.tabName(SheetTarget.date(record.incomingAt, record.deliveryDay, zone))
         }
 
         var done = 0
-        var historyApplied = false
 
-        for ((index, entry) in byTab.entries.withIndex()) {
+        for (entry in byTab.entries) {
             val tab = entry.key
             val records = entry.value
-            // Обмен историей едет в первом запросе: повторять его в каждом —
-            // лишняя работа, скрипт и так дедуплицирует по id.
-            val carried = if (index == 0) exchange else null
             onProgress(SheetWriteProgress(done = done, total = pending.size, address = records.first().deliveryAddress))
             val result = writeTab(
                 tab,
                 records.map { record ->
                     record.toSheetOrder { address -> addressBase?.find(address)?.district }
                 },
-                carried?.operator,
-                carried?.push ?: emptyList(),
             )
             done += records.size
 
@@ -211,14 +188,6 @@ class SheetWriteRepository(
                     // их тоже считаем дублями.
                     outcome.duplicates += result.duplicates.size
                     closeConfirmed(tab, records, result.written + result.duplicates, outcome)
-
-                    if (carried != null && result.history != null) {
-                        history?.apply(
-                            carried,
-                            HistorySyncResult.Success(rows = result.history, accepted = result.accepted),
-                        )
-                        historyApplied = true
-                    }
                 }
 
                 is SheetWriteResult.TabMissing -> {
@@ -240,7 +209,6 @@ class SheetWriteRepository(
         }
 
         onProgress(SheetWriteProgress(done = pending.size, total = pending.size, address = ""))
-        return historyApplied
     }
 
     /**

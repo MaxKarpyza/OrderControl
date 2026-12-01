@@ -44,17 +44,11 @@ sealed interface SheetWriteResult {
      *   уже стоит во вкладке (дедупликация скрипта, версия 4; с версии 5 это
      *   список с номерами строк, раньше — счётчик). Повторная отправка после
      *   обрыва попадает сюда, и эти заказы тоже можно закрыть.
-     * @param history чужие строки общей истории, привезённые тем же ответом;
-     *   `null` — скрипт старый и историю не обменял: нужен отдельный запрос.
-     * @param accepted идентификаторы своих строк истории, которые таблица
-     *   приняла.
      */
     data class Success(
         val tab: String,
         val written: List<SheetWrittenRow>,
         val duplicates: List<SheetWrittenRow> = emptyList(),
-        val history: List<SharedHistoryRow>? = null,
-        val accepted: Set<String> = emptySet(),
     ) : SheetWriteResult
 
     /** Вкладки с таким именем нет: люди создают её сами. */
@@ -82,39 +76,35 @@ sealed interface SheetWriteResult {
  */
 class SheetWriteClient(private val endpointUrl: String = DEFAULT_ENDPOINT) {
 
-    suspend fun write(
-        tab: String,
-        orders: List<SheetWriteOrder>,
-        operator: String? = null,
-        push: List<HistoryPushItem> = emptyList(),
-    ): SheetWriteResult = withContext(Dispatchers.IO) {
-        if (orders.isEmpty()) return@withContext SheetWriteResult.Success(tab, emptyList())
+    suspend fun write(tab: String, orders: List<SheetWriteOrder>): SheetWriteResult =
+        withContext(Dispatchers.IO) {
+            if (orders.isEmpty()) return@withContext SheetWriteResult.Success(tab, emptyList())
 
-        val body = buildWriteBody(tab, orders, operator, push)
+            val body = buildWriteBody(tab, orders)
 
-        // Одна повторная попытка: мобильная сеть рвёт соединение на ровном
-        // месте, а скрипт дедуплицирует заказы, поэтому повтор безопасен.
-        var lastError: IOException? = null
-        repeat(ATTEMPTS) { attempt ->
-            if (attempt > 0) delay(RETRY_DELAY_MS)
-            val response = try {
-                post(body)
-            } catch (e: IOException) {
-                lastError = e
-                Log.w(TAG, "Запись в таблицу: попытка ${attempt + 1} не удалась", e)
-                return@repeat
+            // Одна повторная попытка: мобильная сеть рвёт соединение на ровном
+            // месте, а скрипт дедуплицирует заказы, поэтому повтор безопасен.
+            var lastError: IOException? = null
+            repeat(ATTEMPTS) { attempt ->
+                if (attempt > 0) delay(RETRY_DELAY_MS)
+                val response = try {
+                    post(body)
+                } catch (e: IOException) {
+                    lastError = e
+                    Log.w(TAG, "Запись в таблицу: попытка ${attempt + 1} не удалась", e)
+                    return@repeat
+                }
+
+                val responseBody = response.body
+                if (responseBody == null) {
+                    Log.w(TAG, "Запись в таблицу: HTTP ${response.code} без JSON в теле")
+                    return@withContext SheetWriteResult.Failure("HTTP ${response.code}")
+                }
+                return@withContext parse(responseBody, tab)
             }
 
-            val responseBody = response.body
-            if (responseBody == null) {
-                Log.w(TAG, "Запись в таблицу: HTTP ${response.code} без JSON в теле")
-                return@withContext SheetWriteResult.Failure("HTTP ${response.code}")
-            }
-            return@withContext parse(responseBody, tab)
+            SheetWriteResult.NoNetwork(reason = lastError?.let(::describe))
         }
-
-        SheetWriteResult.NoNetwork(reason = lastError?.let(::describe))
-    }
 
     /** POST и чтение тела ответа; тело — `null`, если сервер ответил не 200. */
     private fun post(body: String): WebAppPost.Response =
@@ -134,14 +124,10 @@ class SheetWriteClient(private val endpointUrl: String = DEFAULT_ENDPOINT) {
             }
         }
 
-        // Нет поля history — скрипт старый: обмен не состоялся.
-        val historyArray = json.optJSONArray("history")
         return SheetWriteResult.Success(
             tab = json.optString("tab", tab),
             written = parseWrittenRows(json.optJSONArray("written")),
             duplicates = parseWrittenRows(json.optJSONArray("duplicates")),
-            history = historyArray?.let(::parseHistoryRows),
-            accepted = if (historyArray != null) parseAccepted(json.optJSONArray("accepted")) else emptySet(),
         )
     }
 
@@ -154,12 +140,11 @@ class SheetWriteClient(private val endpointUrl: String = DEFAULT_ENDPOINT) {
         private const val RETRY_DELAY_MS = 1_500L
 
         /**
-         * Ответ на запись идёт дольше обмена историей: скрипт пишет заказы,
-         * обновляет вкладку `history` и возвращает её целиком. 20 секунд на
-         * слабой сети не хватало, и приложение показывало «нет сети», хотя
-         * заказы уже были записаны.
+         * Запись — короткий запрос: скрипт пишет строки и сразу отвечает.
+         * Историю экран отправляет отдельно и в фоне, поэтому 20 секунд
+         * хватает и на слабой сети.
          */
-        private const val TIMEOUT_MS = 45_000
+        private const val TIMEOUT_MS = 20_000
 
         /**
          * Веб-приложение Apps Script проекта «OrderControl таблица»
@@ -202,45 +187,24 @@ private fun parseWrittenRows(array: JSONArray?): List<SheetWrittenRow> = array?.
 }.orEmpty()
 
 /**
- * Тело POST-запроса: вкладка, список заказов и, опционально, обмен историей.
+ * Тело POST-запроса: вкладка и список заказов.
  *
  * Отдельно от клиента, чтобы состав запроса можно было проверить без сети.
  */
-internal fun buildWriteBody(
-    tab: String,
-    orders: List<SheetWriteOrder>,
-    operator: String? = null,
-    push: List<HistoryPushItem> = emptyList(),
-): String = JSONObject()
-    .put("tab", tab)
-    .put(
-        "orders",
-        JSONArray().apply {
-            orders.forEach { order ->
-                val json = JSONObject()
-                orderFields(order).forEach { (key, value) -> json.put(key, value) }
-                put(json)
-            }
-        },
-    )
-    .apply {
-        // Обмен историей прикладывается только когда он есть: старый скрипт
-        // лишних полей не ждёт, но чистота запроса тоже чего-то стоит.
-        if (operator != null) {
-            put("operator", operator)
-            put(
-                "push",
-                JSONArray().apply {
-                    push.forEach { item ->
-                        val json = JSONObject()
-                        pushFields(item).forEach { (key, value) -> json.put(key, value) }
-                        put(json)
-                    }
-                },
-            )
-        }
-    }
-    .toString()
+internal fun buildWriteBody(tab: String, orders: List<SheetWriteOrder>): String =
+    JSONObject()
+        .put("tab", tab)
+        .put(
+            "orders",
+            JSONArray().apply {
+                orders.forEach { order ->
+                    val json = JSONObject()
+                    orderFields(order).forEach { (key, value) -> json.put(key, value) }
+                    put(json)
+                }
+            },
+        )
+        .toString()
 
 /**
  * Поля заказа, которые уходят скрипту.
