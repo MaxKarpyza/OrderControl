@@ -34,8 +34,8 @@ android {
         targetSdk = 35
         // Схема версий — doc/versions.md: 0.0.100 и +1 к последнему числу
         // на каждую отдельную доработку.
-        versionCode = 159
-        versionName = "0.0.159"
+        versionCode = 160
+        versionName = "0.0.160"
 
         buildConfigField("String", "UPDATE_REPO", "\"$updateRepo\"")
     }
