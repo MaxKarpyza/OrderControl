@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Phone
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -23,7 +25,12 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -36,21 +43,29 @@ import ru.ordercontrol.data.OpenCallItem
 import ru.ordercontrol.data.db.CallRecord
 
 /**
- * Заголовок карточки: имя контакта, номер или «Скрытый номер».
+ * Заголовок карточки: адрес, иначе контакт (если адрес совпадает с контактом —
+ * тогда адрес и есть контакт), иначе номер или «Скрытый номер».
  *
  * У ручного заказа заголовком служит адрес: заказ ввели не по звонку,
  * контакта у него нет, а адрес — главное, что о нём нужно видеть.
  */
 @Composable
-fun CallRecord.cardTitle(): String =
-    displayName?.takeIf { it.isNotBlank() }
-        ?: phoneNormalized?.let { DisplayFormat.phone(it) }
-        ?: if (isManual) {
-            deliveryAddress.takeIf { it.isNotBlank() }
-                ?: stringResource(R.string.manual_record_title)
-        } else {
-            stringResource(R.string.hidden_number)
-        }
+fun CallRecord.cardTitle(): String {
+    val contact = displayName?.takeIf { it.isNotBlank() }
+    val address = deliveryAddress
+    return when {
+        address.isBlank() || address == contact ->
+            contact
+                ?: phoneNormalized?.let { DisplayFormat.phone(it) }
+                ?: if (isManual) {
+                    stringResource(R.string.manual_record_title)
+                } else {
+                    stringResource(R.string.hidden_number)
+                }
+
+        else -> address
+    }
+}
 
 /** Звонок из карточки: открывает наборщик, ничего не набирая сам. */
 fun Context.dial(phone: String) {
@@ -88,14 +103,61 @@ fun InfoLine(label: String, value: String) {
 private val LABEL_WIDTH = 88.dp
 
 /**
- * Общее тело карточки заказа: заголовок «адрес, иначе телефон», кнопка
- * звонка и строки «подпись — значение» — телефон, бутыли, адрес, район,
- * комментарий.
+ * Строка «подпись — значение» с примечанием: если комментарий не влезает,
+ * обрезаем тремя точками; при тапе показываем его целиком в диалоге.
+ */
+@Composable
+private fun NoteLine(label: String, value: String) {
+    var showNote by remember(value) { mutableStateOf(false) }
+    var isTruncated by remember(value) { mutableStateOf(false) }
+
+    Row(modifier = Modifier.fillMaxWidth()) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .width(LABEL_WIDTH)
+                .alignByBaseline(),
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            onTextLayout = { layout -> isTruncated = layout.hasVisualOverflow },
+            modifier = Modifier
+                .weight(1f)
+                .alignByBaseline()
+                .clickable(enabled = isTruncated) { showNote = true },
+        )
+    }
+
+    if (showNote) {
+        AlertDialog(
+            onDismissRequest = { showNote = false },
+            title = { Text(label) },
+            text = { Text(value) },
+            confirmButton = {
+                TextButton(onClick = { showNote = false }) {
+                    Text(stringResource(R.string.action_close))
+                }
+            },
+        )
+    }
+}
+
+/**
+ * Общее тело карточки заказа: заголовок «адрес», кнопка звонка и строки
+ * «подпись — значение» — контакт, телефон, бутыли, район и примечание.
  *
- * [addressInTitle] — адрес уже стоит заголовком, отдельной строкой его
- * не повторяем. [hideEmptyLines] прячет пустые бутыли и комментарий
- * вместо заглушки «не заполнено» — так показывает чужие записи история:
- * у них пустого просто нет.
+ * Адрес уже стоит заголовком, поэтому отдельной строкой его не повторяем;
+ * если адрес не заполнен, строка «Адрес» остаётся с заглушкой «не заполнено».
+ * [hideEmptyLines] прячет пустые бутыли вместо заглушки «не заполнено» — так
+ * показывает чужие записи история: у них пустого просто нет.
  *
  * [headerContent] встаёт между заголовком и строками (бейджи у своей
  * карточки), [content] — после строк (кнопки, время обработки).
@@ -107,10 +169,10 @@ fun RecordCardBody(
     bottles: String,
     address: String,
     district: String?,
+    contact: String? = null,
     onDial: (() -> Unit)? = null,
     headerTrailing: String? = null,
     headerDuration: String? = null,
-    addressInTitle: Boolean = false,
     comment: String? = null,
     hideEmptyLines: Boolean = false,
     headerContent: (@Composable () -> Unit)? = null,
@@ -162,6 +224,14 @@ fun RecordCardBody(
 
     headerContent?.invoke()
 
+    // Контакт пишется в списке только тогда, когда адрес заполнен и
+    // действительно отличается от контакта — иначе заголовок уже показывает его.
+    if (contact != null && address.isNotBlank() && address != contact) {
+        InfoLine(
+            label = stringResource(R.string.main_contact),
+            value = contact,
+        )
+    }
     InfoLine(
         label = stringResource(R.string.main_phone),
         value = phone,
@@ -172,10 +242,11 @@ fun RecordCardBody(
             value = bottles.ifBlank { stringResource(R.string.main_not_filled) },
         )
     }
-    if (!addressInTitle) {
+    // Адрес уже в заголовке, отдельной строкой его не повторяем.
+    if (address.isBlank()) {
         InfoLine(
             label = stringResource(R.string.main_address),
-            value = address.ifBlank { stringResource(R.string.main_not_filled) },
+            value = stringResource(R.string.main_not_filled),
         )
     }
     district?.takeIf { it.isNotBlank() }?.let { districtValue ->
@@ -185,7 +256,7 @@ fun RecordCardBody(
         )
     }
     comment?.takeIf { it.isNotBlank() }?.let { commentValue ->
-        InfoLine(
+        NoteLine(
             label = stringResource(R.string.form_comment),
             value = commentValue,
         )
@@ -236,10 +307,11 @@ fun RecordCardShell(
                 bottles = record.bottlesText,
                 address = record.deliveryAddress,
                 district = record.district,
+                contact = record.displayName?.takeIf { it.isNotBlank() },
+                comment = record.comment,
                 onDial = onDial,
                 headerTrailing = headerTrailing,
                 headerDuration = headerDuration,
-                addressInTitle = record.isManual && record.deliveryAddress.isNotBlank(),
                 headerContent = {
                     BadgeRow(
                         skipped = record.isSkipped,
