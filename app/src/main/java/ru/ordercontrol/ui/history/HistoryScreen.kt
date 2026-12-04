@@ -286,7 +286,6 @@ private fun SharedHistoryCard(entry: SharedHistoryEntry) {
                 address = entry.address,
                 district = entry.district,
                 onDial = { context.dial(entry.phone) },
-                addressInTitle = entry.address.isNotBlank(),
                 comment = entry.comment,
                 hideEmptyLines = true,
             ) {

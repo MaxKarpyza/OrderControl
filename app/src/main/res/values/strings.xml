@@ -49,6 +49,7 @@
     <string name="main_processed_toast">Все заказы отмечены обработанными</string>
     <string name="main_settings">Настройки</string>
     <string name="main_bottles">Бутыли</string>
+    <string name="main_contact">Контакт</string>
     <string name="main_phone">Телефон</string>
     <string name="main_phone_unknown">не определён</string>
     <string name="main_address">Адрес</string>
