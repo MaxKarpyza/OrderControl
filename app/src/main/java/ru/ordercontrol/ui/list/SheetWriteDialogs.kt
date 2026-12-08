@@ -40,6 +40,7 @@ internal fun WriteProgressDialog(
                     LinearProgressIndicator(
                         progress = { (done.toFloat() / total).coerceIn(0f, 1f) },
                         modifier = Modifier.fillMaxWidth(),
+                        drawStopIndicator = {},
                     )
                 } else {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())

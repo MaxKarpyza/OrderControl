@@ -142,6 +142,7 @@ fun UpdateBanner(modifier: Modifier = Modifier) {
                         LinearProgressIndicator(
                             progress = { downloading.percent / 100f },
                             modifier = Modifier.fillMaxWidth(),
+                            drawStopIndicator = {},
                         )
                         downloading.status?.let { status ->
                             Text(
@@ -331,6 +332,7 @@ fun UpdateSection() {
             LinearProgressIndicator(
                 progress = { downloading.percent / 100f },
                 modifier = Modifier.fillMaxWidth(),
+                drawStopIndicator = {},
             )
             downloading.status?.let { status ->
                 Text(
