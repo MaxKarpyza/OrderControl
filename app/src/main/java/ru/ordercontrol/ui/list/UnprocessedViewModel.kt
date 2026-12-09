@@ -100,6 +100,9 @@ class UnprocessedViewModel(application: Application) : AndroidViewModel(applicat
 
     private var writeJob: Job? = null
 
+    /** Автозакрытие итога при полном успехе: отдельный Job, чтобы отменять. */
+    private var writeAutoDismissJob: Job? = null
+
     init {
         observeItems()
         observeSort()
@@ -361,6 +364,8 @@ class UnprocessedViewModel(application: Application) : AndroidViewModel(applicat
     override fun onCleared() {
         writeJob?.cancel()
         writeJob = null
+        writeAutoDismissJob?.cancel()
+        writeAutoDismissJob = null
         sheetTabs = emptyList()
         super.onCleared()
     }
@@ -377,6 +382,8 @@ class UnprocessedViewModel(application: Application) : AndroidViewModel(applicat
      */
     fun sendToSheet() {
         if (writePhase == SheetWritePhase.Writing) return
+        writeAutoDismissJob?.cancel()
+        writeAutoDismissJob = null
         writeJob = viewModelScope.launch {
             val context = getApplication<Application>()
             writePhase = SheetWritePhase.Writing
@@ -405,6 +412,7 @@ class UnprocessedViewModel(application: Application) : AndroidViewModel(applicat
             // записи это заметно удлиняло ожидание.
             if (writePhase == SheetWritePhase.Done) {
                 syncSharedHistory(immediately = true)
+                scheduleWriteAutoDismiss()
             }
         }
     }
@@ -418,10 +426,33 @@ class UnprocessedViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun dismissWriteResult() {
+        writeAutoDismissJob?.cancel()
+        writeAutoDismissJob = null
         writePhase = SheetWritePhase.Idle
         writeProgress = null
         writeOutcome = null
         writeError = null
+    }
+
+    /**
+     * Полный успех: все адреса записаны или уже стояли в таблице, ни одна
+     * запись не потерялась, ошибок нет. Дубли и пропущенные звонки —
+     * штатная часть списка, автозакрытию не мешают.
+     */
+    private fun SheetWriteOutcome.isFullySuccessful(): Boolean =
+        total > 0 && errors.isEmpty() && notConfirmed.isEmpty()
+
+    /**
+     * Закрывает итог сам, чтобы оператору не нужен был лишний клик.
+     * При ошибке или непотверждённых адресах окно остаётся: его надо прочитать.
+     */
+    private fun scheduleWriteAutoDismiss() {
+        val outcome = writeOutcome ?: return
+        if (!outcome.isFullySuccessful()) return
+        writeAutoDismissJob = viewModelScope.launch {
+            delay(WRITE_AUTO_DISMISS_DELAY_MS)
+            if (writePhase == SheetWritePhase.Done) dismissWriteResult()
+        }
     }
 
     private fun showOutcome(outcome: SheetCheckOutcome) {
@@ -465,5 +496,8 @@ class UnprocessedViewModel(application: Application) : AndroidViewModel(applicat
 
         /** Пауза перед отправкой в общую историю: склеивает отметки подряд. */
         const val HISTORY_SYNC_DELAY_MS = 1_500L
+
+        /** Задержка перед автозакрытием итога успешной отправки. */
+        const val WRITE_AUTO_DISMISS_DELAY_MS = 2_000L
     }
 }
