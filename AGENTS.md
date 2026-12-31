@@ -3,9 +3,10 @@
 ## GitHub и релизы
 
 - Репозиторий: https://github.com/MaxKarpyza/OrderControl — **публичный**.
-- Ветка `main`. Тег `v0.0.NNN` всегда совпадает с `versionName` в `app/build.gradle.kts`.
+- Ветка `main`. Тег `vX.Y.Z` (текущая ветка `v0.1.N`) всегда совпадает с
+  `versionName` в `app/build.gradle.kts`.
 - Пуш тега запускает `.github/workflows/release.yml`: сборка подписанного
-  `assembleRelease`, публикация `OrderControl-0.0.NNN.apk` в GitHub Releases.
+  `assembleRelease`, публикация `OrderControl-X.Y.Z.apk` в GitHub Releases.
 - Обычный пуш в `main` релиз не создаёт — только тег `v*`.
 - В workflow сборка обёрнута в 3 попытки: GitHub и `services.gradle.org`
   периодически отдают 504/таймаут.
@@ -18,9 +19,10 @@
 .\scripts\release.ps1 -Note "Что сделано"
 ```
 
-Скрипт поднимает `versionCode` на 1, ставит `versionName = 0.0.NNN`, добавляет
-строку в `doc/versions.md`, коммитит, ставит тег и пушит. CI собирает и
-публикует релиз за ~3–4 минуты. Вручную версию не бампать.
+Скрипт поднимает `versionCode` на 1, увеличивает последнее число `versionName`
+(`0.1.0` → `0.1.1`), добавляет строку в `doc/versions.md`, коммитит, ставит тег
+и пушит. Флаг `-Minor` переводит на следующую minor-ветку (`0.1.N` → `0.2.0`).
+CI собирает и публикует релиз за ~3–4 минуты. Вручную версию не бампать.
 
 ## Подпись
 

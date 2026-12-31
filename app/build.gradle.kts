@@ -32,10 +32,10 @@ android {
         applicationId = "ru.ordercontrol"
         minSdk = 30
         targetSdk = 35
-        // Схема версий — doc/versions.md: 0.0.100 и +1 к последнему числу
+        // Схема версий — doc/versions.md: versionCode сквозной, versionName major.minor.N
         // на каждую отдельную доработку.
-        versionCode = 163
-        versionName = "0.0.163"
+        versionCode = 164
+        versionName = "0.1.0"
 
         buildConfigField("String", "UPDATE_REPO", "\"$updateRepo\"")
     }
