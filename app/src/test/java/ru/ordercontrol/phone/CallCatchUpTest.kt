@@ -81,6 +81,64 @@ class CallCatchUpTest {
     }
 
     @Test
+    fun `sync fills hidden call from its own entry and keeps previous processed call`() = runTest {
+        val now = System.currentTimeMillis()
+        val t1 = now - 5 * 60_000
+        val entry1 = callLog.add("+79991111111", date = t1 + 2_000)
+        val first = repository.registerIncoming(
+            numberRaw = "+79991111111",
+            answered = true,
+            incomingAt = t1,
+            callLogId = null,
+        )!!
+        repository.markAllProcessed()
+        // Второй звонок без номера; его строки в журнале на момент создания ещё нет.
+        val second = repository.registerIncoming(
+            numberRaw = null,
+            answered = true,
+            incomingAt = t1 + 2_500,
+            callLogId = null,
+        )!!
+        val entry2 = callLog.add("+79992222222", date = t1 + 6_000)
+
+        CallSync.syncWith(callLog, repository)
+
+        val firstRecord = callDao.byId(first)!!
+        val secondRecord = callDao.byId(second)!!
+        assertEquals(entry1, firstRecord.callLogId)
+        assertEquals(entry2, secondRecord.callLogId)
+        assertEquals("+79992222222", secondRecord.phoneNormalized)
+    }
+
+    @Test
+    fun `sync does not give previous call's entry to a hidden call`() = runTest {
+        val now = System.currentTimeMillis()
+        val t1 = now - 5 * 60_000
+        val entry1 = callLog.add("+79991111111", date = t1 + 1_000)
+        val first = repository.registerIncoming(
+            numberRaw = "+79991111111",
+            answered = true,
+            incomingAt = t1,
+            callLogId = null,
+        )!!
+        val second = repository.registerIncoming(
+            numberRaw = null,
+            answered = true,
+            incomingAt = t1 + 2_500,
+            callLogId = null,
+        )!!
+
+        CallSync.syncWith(callLog, repository)
+
+        val firstRecord = callDao.byId(first)!!
+        assertEquals(entry1, firstRecord.callLogId)
+        assertEquals("+79991111111", firstRecord.phoneNormalized)
+        val secondRecord = callDao.byId(second)!!
+        assertTrue(secondRecord.phoneNormalized == null)
+        assertTrue(secondRecord.callLogId == null)
+    }
+
+    @Test
     fun `запись новее двух минут пропускается catchUp`() = runTest {
         // Свежий звонок ещё пишется финализатором ресивера — восстановление
         // не должно создавать по нему дубль.

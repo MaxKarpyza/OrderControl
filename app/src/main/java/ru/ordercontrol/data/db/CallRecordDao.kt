@@ -130,12 +130,20 @@ interface CallRecordDao {
     @Query("UPDATE call_records SET callLogId = :callLogId WHERE id = :id AND callLogId IS NULL")
     suspend fun setCallLogId(id: Long, callLogId: Long): Int
 
-    /** Необработанные записи известных номеров без привязки к журналу. */
+    /** Записи известных номеров без привязки к журналу (в том числе обработанные). */
     @Query(
-        "SELECT * FROM call_records WHERE isProcessed = 0 AND callLogId IS NULL " +
-            "AND phoneNormalized IS NOT NULL",
+        "SELECT * FROM call_records WHERE isManual = 0 AND callLogId IS NULL " +
+            "AND phoneNormalized IS NOT NULL AND incomingAt >= :since " +
+            "ORDER BY incomingAt ASC, id ASC",
     )
-    suspend fun openWithoutCallLogId(): List<CallRecord>
+    suspend fun recordsWithoutCallLogId(since: Long): List<CallRecord>
+
+    /** Не ручные записи в окне времени: нужны, чтобы не отдать их строку журнала чужому звонку. */
+    @Query(
+        "SELECT * FROM call_records WHERE isManual = 0 AND incomingAt BETWEEN :from AND :to " +
+            "ORDER BY incomingAt ASC, id ASC",
+    )
+    suspend fun recordsBetween(from: Long, to: Long): List<CallRecord>
 
     /** Все идентификаторы журнала, уже привязанные к записям. */
     @Query("SELECT callLogId FROM call_records WHERE callLogId IS NOT NULL")

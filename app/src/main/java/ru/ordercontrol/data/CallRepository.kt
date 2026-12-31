@@ -104,8 +104,13 @@ class CallRepository(
         callDao.setCallLogId(recordId, callLogId)
     }
 
-    /** Записи, у которых ещё нет привязки к системному журналу. */
-    suspend fun openWithoutCallLogId(): List<CallRecord> = callDao.openWithoutCallLogId()
+    /** Записи известных номеров без привязки к системному журналу. */
+    suspend fun recordsWithoutCallLogId(since: Long): List<CallRecord> =
+        callDao.recordsWithoutCallLogId(since)
+
+    /** Не ручные записи в окне времени — для сопоставления с журналом. */
+    suspend fun recordsBetween(from: Long, to: Long): List<CallRecord> =
+        callDao.recordsBetween(from, to)
 
     /** Идентификаторы журнала, уже занятые записями. */
     suspend fun usedCallLogIds(): Set<Long> = callDao.usedCallLogIds().toSet()

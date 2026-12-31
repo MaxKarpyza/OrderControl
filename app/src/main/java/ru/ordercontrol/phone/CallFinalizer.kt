@@ -22,41 +22,67 @@ class CallFinalizer(
      * Создаёт запись о завершившемся звонке.
      *
      * Номер берётся из `PHONE_STATE`, а при его отсутствии — из журнала,
-     * если журнал уже содержит этот звонок. В любом случае запись создаётся
-     * сразу: оператор открывает форму через секунду после звонка.
+     * если журнал уже содержит свободную строку этого звонка. Строка,
+     * уже принадлежащая другой записи, не переиспользуется: иначе новый
+     * звонок получал бы номер предыдущего и склеивался с его карточкой.
+     * В любом случае запись создаётся сразу.
      *
      * Тело выполняется под процесс-широким локом [CallWrites]: иначе
      * восстановление на холодном старте задваивало бы эту запись.
      */
     suspend fun resolve(session: CallSession): Long? = CallWrites.mutex.withLock {
         val sessionNumber = PhoneNormalizer.normalize(session.number)
-        // К `IDLE` журнал обычно уже содержит звонок, и его `DURATION` —
-        // длительность разговора. В сессии есть только начало звонка,
-        // поэтому там учтено ещё и время дозвона: журнал точнее.
-        val entry = if (callLog.hasPermission()) findEntry(session) else null
+        val now = System.currentTimeMillis()
+
+        val entries = if (callLog.hasPermission()) {
+            callLog.incomingBetween(
+                session.startedAt - MATCH_RANGE_MS,
+                session.startedAt + MATCH_RANGE_MS,
+            )
+        } else {
+            emptyList()
+        }
+        val nearby = calls.recordsBetween(
+            from = session.startedAt - MATCH_RANGE_MS,
+            to = session.startedAt + MATCH_RANGE_MS,
+        )
+        val claimed = CallLogMatcher.claimedEntryIds(
+            records = nearby.map {
+                CallLogRecordRef(
+                    recordId = it.id,
+                    phone = it.phoneNormalized,
+                    incomingAt = it.incomingAt,
+                    callLogId = it.callLogId,
+                )
+            },
+            entries = entries,
+        )
+
+        val entry = pickEntry(session, sessionNumber, entries, claimed)
+        // Время ответа журнал пишет только для отвеченного звонка, а в сессии
+        // есть только начало звонка: если журнал уже знает звонок, его
+        // длительность точнее.
         val durationSec = entry
-            // Без номера в сессии запись журнала уже выбрана по времени;
-            // с номером — сверяем, чтобы не взять длительность чужого звонка.
-            ?.takeIf {
-                sessionNumber == null ||
-                    PhoneNormalizer.normalize(it.number) == sessionNumber
-            }
             ?.durationSec
             ?.takeIf { it > 0 }
-            ?: session.durationSecAt(System.currentTimeMillis())
+            ?: session.durationSecAt(now)
 
         if (sessionNumber != null) {
+            val matchedEntry = entry?.takeIf {
+                PhoneNormalizer.normalize(it.number) == sessionNumber
+            }
             return@withLock calls.registerIncoming(
                 numberRaw = session.number,
                 answered = session.answered,
                 incomingAt = session.startedAt,
-                callLogId = null,
+                callLogId = matchedEntry?.id,
                 durationSec = durationSec,
             )
         }
 
-        // Номер пустой. Пробуем журнал один раз — без ожидания.
-        if (entry != null && !calls.isCallLogIdKnown(entry.id)) {
+        // Номер пустой. Журнал мог ещё не обновиться — тогда создаётся
+        // запись без номера, а номер появится при следующей сверке.
+        if (entry != null) {
             return@withLock calls.registerIncoming(
                 numberRaw = entry.number,
                 answered = entry.answered,
@@ -66,9 +92,6 @@ class CallFinalizer(
             )
         }
 
-        // Журнал ещё не обновился: запись создаётся сразу, номер появится
-        // при следующей сверке. Если номер так и не найдётся, запись
-        // останется со пометкой «скрытый номер».
         calls.registerIncoming(
             numberRaw = null,
             answered = session.answered,
@@ -76,6 +99,30 @@ class CallFinalizer(
             callLogId = null,
             durationSec = durationSec,
         )
+    }
+
+    /**
+     * Свободная строка журнала для сессии.
+     *
+     * При известном номере берётся только строка с тем же номером. При
+     * пустом — ближайшая по времени свободная строка: строки, которые уже
+     * объясняются существующими записями, в [claimed] и не выбираются.
+     */
+    private fun pickEntry(
+        session: CallSession,
+        sessionNumber: String?,
+        entries: List<CallLogEntry>,
+        claimed: Set<Long>,
+    ): CallLogEntry? {
+        val from = session.startedAt - CallLogMatcher.SKEW_MS
+        val to = session.startedAt + CallLogMatcher.LATE_MS
+        return entries.asSequence()
+            .filter { it.id !in claimed && it.date in from..to }
+            .filter { entry ->
+                sessionNumber == null ||
+                    PhoneNormalizer.normalize(entry.number) == sessionNumber
+            }
+            .minByOrNull { kotlin.math.abs(it.date - session.startedAt) }
     }
 
     /**
@@ -92,26 +139,8 @@ class CallFinalizer(
             ((endedAt - startedAt) / 1000).toInt().takeIf { it > 0 }
         }
 
-    /**
-     * Запись журнала для звонка с пустым номером в `PHONE_STATE`.
-     *
-     * Пустой номер обычно означает, что прошивка его не отдала, а не то,
-     * что номер скрыт. Берём звонок, ближайший по времени к началу сессии,
-     * а не самый свежий: в журнале могут быть звонки с другим временем
-     * из-за перевода часов.
-     */
-    fun findEntry(session: CallSession): CallLogEntry? {
-        val since = session.startedAt - CLOCK_SKEW_MS
-        val until = session.startedAt + MATCH_WINDOW_MS
-        return callLog.latestIncomingSince(since)
-            .filter { it.date in since..until }
-            .minByOrNull { kotlin.math.abs(it.date - session.startedAt) }
-    }
-
-    private companion object {
-        const val CLOCK_SKEW_MS = 5 * 1000L
-
-        /** Насколько после начала звонка запись журнала ещё считается этой. */
-        const val MATCH_WINDOW_MS = 60 * 1000L
+    internal companion object {
+        /** Насколько широко вокруг начала звонка искать журнал и записи. */
+        const val MATCH_RANGE_MS = 5 * 60 * 1000L
     }
 }

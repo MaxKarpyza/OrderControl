@@ -135,14 +135,24 @@ class FakeCallRecordDao : CallRecordDao {
                 !it.isSkipped && it.isAnswered != false
         }
 
-    override suspend fun openWithoutCallLogId(): List<CallRecord> =
-        openRecords().filter { it.callLogId == null && it.phoneNormalized != null }
+    override suspend fun recordsWithoutCallLogId(since: Long): List<CallRecord> =
+        records
+            .filter {
+                !it.isManual && it.callLogId == null &&
+                    it.phoneNormalized != null && it.incomingAt >= since
+            }
+            .sortedWith(compareBy({ it.incomingAt }, { it.id }))
+
+    override suspend fun recordsBetween(from: Long, to: Long): List<CallRecord> =
+        records
+            .filter { !it.isManual && it.incomingAt in from..to }
+            .sortedWith(compareBy({ it.incomingAt }, { it.id }))
 
     override suspend fun usedCallLogIds(): List<Long> =
         records.mapNotNull { it.callLogId }
 
     override suspend fun openWithoutNumber(): List<CallRecord> =
-        openRecords().filter { it.phoneNormalized == null }
+        records.filter { !it.isProcessed && !it.isManual && it.phoneNormalized == null }
 
     override suspend fun countNear(phone: String, from: Long, to: Long): Long =
         records.count {

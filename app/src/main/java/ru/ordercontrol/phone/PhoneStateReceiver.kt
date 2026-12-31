@@ -11,6 +11,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import ru.ordercontrol.AppGraph
 import ru.ordercontrol.widget.WidgetRefresh
 
@@ -61,11 +63,11 @@ class PhoneStateReceiver : BroadcastReceiver() {
                 // У входящего звонка перед OFFHOOK есть RINGING. Если сеанса
                 // нет — звонок исходящий: оператор звонит клиенту.
                 val incoming = store.markAnswered(subscriptionId = subscriptionId)
-                if (!incoming) store.markOutgoing()
+                if (!incoming) store.markOutgoing(subscriptionId)
             }
 
             TelephonyManager.EXTRA_STATE_IDLE -> {
-                val outgoing = store.clearOutgoing()
+                val outgoing = store.clearOutgoing(subscriptionId)
                 val sessions = store.finish(subscriptionId)
                 holdAsync(context.applicationContext) {
                     if (sessions.isEmpty()) {
@@ -96,16 +98,21 @@ class PhoneStateReceiver : BroadcastReceiver() {
      * попадает в запись.
      */
     private suspend fun finalizeSessions(context: Context, sessions: List<CallSession>) {
-        try {
+        // Сначала более ранние звонки: от порядка зависит выбор строки
+        // журнала и склейка повторного номера.
+        finalizeMutex.withLock {
             val finalizer = CallFinalizer(
                 calls = AppGraph.calls,
                 callLog = CallLogReader(context),
             )
-            sessions.forEach { finalizer.resolve(it) }
-        } catch (e: Exception) {
-            // Сбой журнала или базы не должен ронять приложение,
-            // но и молча терять звонок нельзя: пишем причину в лог.
-            Log.e(TAG, "Не удалось создать запись о звонке", e)
+            sessions.sortedBy { it.startedAt }.forEach { session ->
+                try {
+                    finalizer.resolve(session)
+                } catch (e: Exception) {
+                    // Сбой одного звонка не должен терять остальные.
+                    Log.e(TAG, "Не удалось создать запись о звонке (sim=${session.subscriptionId})", e)
+                }
+            }
         }
 
         WidgetRefresh.updateAll(context)
@@ -135,6 +142,7 @@ class PhoneStateReceiver : BroadcastReceiver() {
     private companion object {
         const val TAG = "PhoneStateReceiver"
         val receiverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val finalizeMutex = Mutex()
         const val EXTRA_SUBSCRIPTION = "subscription"
 
         /** Через сколько ещё раз проверить журнал после звонка. */

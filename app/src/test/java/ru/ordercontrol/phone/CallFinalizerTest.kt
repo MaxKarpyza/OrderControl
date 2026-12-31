@@ -118,6 +118,44 @@ class CallFinalizerTest {
     }
 
     @Test
+    fun `previous open record is not overwritten by the next hidden call`() = runTest {
+        // Предыдущий звонок: номер из PHONE_STATE, в журнале уже есть его
+        // строка (время ответа чуть позже начала), но callLogId ещё не привязан.
+        callLog.add("+79991234567", date = callAt + 1_000)
+        val previous = repository.registerIncoming(
+            numberRaw = "+79991234567",
+            answered = true,
+            incomingAt = callAt,
+            callLogId = null,
+        )!!
+
+        // Следующий звонок без номера в PHONE_STATE, его строки в журнале ещё нет.
+        val next = finalizer.resolve(
+            CallSession(subscriptionId = 0, number = null, startedAt = callAt + 3_000, answered = true),
+        )!!
+
+        assertEquals(2, callDao.all().size)
+        assertTrue(previous != next)
+        val first = callDao.byId(previous)!!
+        assertEquals(callAt, first.incomingAt)
+        assertEquals("+79991234567", first.phoneNormalized)
+        val second = callDao.byId(next)!!
+        assertNull(second.phoneNormalized)
+        assertNull(second.callLogId)
+    }
+
+    @Test
+    fun `known number binds its call log entry right away`() = runTest {
+        val entryId = callLog.add("+79991234567", date = callAt + 5_000)
+
+        val id = finalizer.resolve(
+            CallSession(subscriptionId = 0, number = "+79991234567", startedAt = callAt, answered = true),
+        )!!
+
+        assertEquals(entryId, callDao.byId(id)!!.callLogId)
+    }
+
+    @Test
     fun `call log entry of a previous call is not reused`() = runTest {
         val oldId = callLog.add("+79991234567", date = callAt + 1000)
         repository.registerIncoming(

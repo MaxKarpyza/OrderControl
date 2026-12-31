@@ -34,16 +34,28 @@ object CallSync {
     suspend fun sync(context: Context) = CallWrites.mutex.withLock {
         val reader = CallLogReader(context)
         if (!reader.hasPermission()) return@withLock
+        syncLocked(reader, AppGraph.calls)
+    }
 
-        val taken = AppGraph.calls.usedCallLogIds().toMutableSet()
-        fillMissingNumbers(reader, taken)
-        backfillCallLogIds(reader, taken)
-        syncCallbacks(reader)
+    /** Вариант [sync] без Android-контекста — для тестов. */
+    internal suspend fun syncWith(reader: CallLogSource, calls: CallRepository) =
+        CallWrites.mutex.withLock {
+            if (!reader.hasPermission()) return@withLock
+            syncLocked(reader, calls)
+        }
 
-        val refs = AppGraph.calls.openCallRefs()
-        if (refs.isEmpty()) return@withLock
-        val existing = reader.existingIds(refs.map { it.callLogId }) ?: return@withLock
-        AppGraph.calls.reconcileWithCallLog(existing)
+    private suspend fun syncLocked(reader: CallLogSource, calls: CallRepository) {
+        val taken = calls.usedCallLogIds().toMutableSet()
+        // Сначала привязываем журнал к записям с известным номером (включая
+        // уже обработанные): иначе скрытый звонок мог бы забрать их строку.
+        backfillCallLogIds(reader, calls, taken)
+        fillMissingNumbers(reader, calls, taken)
+        syncCallbacks(reader, calls)
+
+        val refs = calls.openCallRefs()
+        if (refs.isEmpty()) return
+        val existing = reader.existingIds(refs.map { it.callLogId }) ?: return
+        calls.reconcileWithCallLog(existing)
     }
 
     /**
@@ -56,8 +68,11 @@ object CallSync {
      *
      * @return сколько записей перестали быть пропущенными.
      */
-    suspend fun syncCallbacks(reader: CallLogSource): Int {
-        val pending = AppGraph.calls.openMissed()
+    suspend fun syncCallbacks(reader: CallLogSource): Int =
+        syncCallbacks(reader, AppGraph.calls)
+
+    private suspend fun syncCallbacks(reader: CallLogSource, calls: CallRepository): Int {
+        val pending = calls.openMissed()
         if (pending.isEmpty()) return 0
 
         // Журнал смотрим с момента самого раннего пропущенного, но не дальше
@@ -74,7 +89,7 @@ object CallSync {
             val phone = PhoneNormalizer.normalize(entry.number) ?: return@mapNotNull null
             CallbackCall(phone = phone, date = entry.date, durationSec = entry.durationSec)
         }
-        return AppGraph.calls.markAnsweredByCallback(callbacks)
+        return calls.markAnsweredByCallback(callbacks)
     }
 
     /**
@@ -141,15 +156,19 @@ object CallSync {
      * Номер не попал в запись вовремя (журнал отстал сильнее, чем ждали).
      * Если в журнале есть звонок в том же окне — подставляем номер и имя.
      */
-    private suspend fun fillMissingNumbers(reader: CallLogSource, taken: MutableSet<Long>) {
-        val pending = AppGraph.calls.openWithoutNumber()
+    private suspend fun fillMissingNumbers(
+        reader: CallLogSource,
+        calls: CallRepository,
+        taken: MutableSet<Long>,
+    ) {
+        val pending = calls.openWithoutNumber().sortedBy { it.incomingAt }
         if (pending.isEmpty()) return
 
         for (record in pending) {
             val entry = findEntry(reader, record.incomingAt, taken) ?: continue
             val phone = PhoneNormalizer.normalize(entry.number) ?: continue
 
-            AppGraph.calls.fillNumber(
+            calls.fillNumber(
                 recordId = record.id,
                 phone = phone,
                 callLogId = entry.id,
@@ -159,16 +178,20 @@ object CallSync {
     }
 
     /** Привязывает журнал к записям, созданным без него. */
-    private suspend fun backfillCallLogIds(reader: CallLogSource, taken: MutableSet<Long>) {
-        val pending = AppGraph.calls.openWithoutCallLogId()
+    private suspend fun backfillCallLogIds(
+        reader: CallLogSource,
+        calls: CallRepository,
+        taken: MutableSet<Long>,
+    ) {
+        val since = System.currentTimeMillis() - MAX_LOOKBACK_MS
+        val pending = calls.recordsWithoutCallLogId(since)
         if (pending.isEmpty()) return
 
         for (record in pending) {
             val phone = record.phoneNormalized ?: continue
-            val entry = findEntry(reader, record.incomingAt, taken) ?: continue
-            if (PhoneNormalizer.normalize(entry.number) != phone) continue
+            val entry = findEntry(reader, record.incomingAt, taken, phone) ?: continue
 
-            AppGraph.calls.attachCallLogId(recordId = record.id, callLogId = entry.id)
+            calls.attachCallLogId(recordId = record.id, callLogId = entry.id)
             taken += entry.id
         }
     }
@@ -178,9 +201,11 @@ object CallSync {
         reader: CallLogSource,
         atMillis: Long,
         taken: Set<Long>,
+        phone: String? = null,
     ): CallLogEntry? = reader
         .incomingBetween(atMillis - WINDOW_MS, atMillis + WINDOW_MS)
         .filter { it.id !in taken }
+        .filter { phone == null || PhoneNormalizer.normalize(it.number) == phone }
         .minByOrNull { kotlin.math.abs(it.date - atMillis) }
 
     private const val WINDOW_MS = 5 * 60 * 1000L
